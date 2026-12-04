@@ -239,7 +239,7 @@ Caso queira ativar o refinamento de texto e sugestões de checklist via LLM:
 ```bash
 cd backend
 # Windows:
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m pytest -v
 # Linux / macOS:
 # pytest -v
 ```
