@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from typing import Literal, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
@@ -30,6 +31,34 @@ from app.schemas.models import (
 )
 
 router = APIRouter(prefix="/api")
+
+COMPETENCIA_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+DATE_OR_TS_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(\s\d{2}:\d{2}:\d{2})?$")
+MAX_PDF_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def _validate_competencia(competencia: str) -> None:
+    if not COMPETENCIA_RE.match(competencia):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Competência inválida '{competencia}'. Use o formato AAAA-MM (ex.: 2026-10).",
+        )
+
+
+def _validate_date_str(label: str, value: str) -> None:
+    if not DATE_OR_TS_RE.match(value.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} inválida '{value}'. Use AAAA-MM-DD ou AAAA-MM-DD HH:MM:SS.",
+        )
+
+
+def _csv_safe(value: object) -> str:
+    """Neutraliza CSV formula injection (=, +, -, @) ao abrir em Excel/Sheets."""
+    s = str(value)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{s}"
+    return s
 
 
 @router.get("/health")
@@ -63,11 +92,15 @@ def list_contract_pdfs() -> list[dict]:
 
 @router.post("/contracts/extract-kit/{filename}", response_model=ContractExtractionResponse)
 def extract_kit_contract(filename: str, use_llm: bool = Query(default=True)) -> ContractExtractionResponse:
-    safe_name = filename.replace("/", "").replace("\\", "")
-    pdf_path = CONTRACTS_DIR / safe_name
-    if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
-        raise HTTPException(status_code=404, detail=f"Contrato PDF não encontrado: {safe_name}")
-    return extract_contract_from_pdf(safe_name, pdf_path.read_bytes(), use_llm=use_llm)
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+    pdf_path = (CONTRACTS_DIR / filename).resolve()
+    if pdf_path.parent != CONTRACTS_DIR.resolve() or not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=404, detail=f"Contrato PDF não encontrado: {filename}")
+    try:
+        return extract_contract_from_pdf(filename, pdf_path.read_bytes(), use_llm=use_llm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/contracts/extract-upload", response_model=ContractExtractionResponse)
@@ -77,8 +110,13 @@ def extract_uploaded_contract(
 ) -> ContractExtractionResponse:
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Envie um arquivo em formato PDF.")
-    content = file.file.read()
-    return extract_contract_from_pdf(file.filename, content, use_llm=use_llm)
+    content = file.file.read(MAX_PDF_UPLOAD_BYTES + 1)
+    if len(content) > MAX_PDF_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Arquivo PDF excede o limite de 5 MB.")
+    try:
+        return extract_contract_from_pdf(file.filename, content, use_llm=use_llm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/reconciliation/{competencia}", response_model=PortfolioReconciliationResponse)
@@ -86,6 +124,7 @@ def reconcile_competencia(
     competencia: str,
     policy: Optional[SimulationPolicy] = None,
 ) -> PortfolioReconciliationResponse:
+    _validate_competencia(competencia)
     reconciler = PortfolioReconciler()
     return reconciler.reconcile_month(competencia, policy=policy or SimulationPolicy())
 
@@ -102,6 +141,7 @@ def calculate_client_month(
     competencia: str,
     policy: Optional[SimulationPolicy] = None,
 ) -> BillingCalculationResult:
+    _validate_competencia(competencia)
     ledger = get_ledger()
     if cliente not in ledger.rules_by_cliente:
         raise HTTPException(status_code=404, detail=f"Cliente não encontrado: {cliente}")
@@ -118,6 +158,8 @@ def get_client_date_diff(
     clock_b: Literal["data_processamento", "data_informada"] = Query(default="data_processamento"),
     exclude_reversals: bool = Query(default=True),
 ) -> DateDiffResult:
+    _validate_date_str("date_a", date_a)
+    _validate_date_str("date_b", date_b)
     ledger = get_ledger()
     if cliente not in ledger.rules_by_cliente:
         raise HTTPException(status_code=404, detail=f"Cliente não encontrado: {cliente}")
@@ -139,6 +181,8 @@ def export_client_diff_csv(
     date_b: str = Query(default="2026-10-31 23:59:59"),
     clock_b: Literal["data_processamento", "data_informada"] = Query(default="data_processamento"),
 ) -> StreamingResponse:
+    _validate_date_str("date_a", date_a)
+    _validate_date_str("date_b", date_b)
     ledger = get_ledger()
     if cliente not in ledger.rules_by_cliente:
         raise HTTPException(status_code=404, detail=f"Cliente não encontrado: {cliente}")
@@ -165,15 +209,15 @@ def export_client_diff_csv(
     for p in diff.people:
         writer.writerow(
             [
-                p.pessoa_id,
-                p.tipo,
-                p.plano,
-                p.cnpj,
-                p.razao_social,
-                p.direction,
-                p.data_informada,
-                p.data_processamento,
-                p.origem,
+                _csv_safe(p.pessoa_id),
+                _csv_safe(p.tipo),
+                _csv_safe(p.plano),
+                _csv_safe(p.cnpj),
+                _csv_safe(p.razao_social),
+                _csv_safe(p.direction),
+                _csv_safe(p.data_informada),
+                _csv_safe(p.data_processamento),
+                _csv_safe(p.origem),
                 "SIM" if p.occurred_before_cutoff else "NAO",
                 f"{p.unit_price:.2f}",
                 f"{p.monetary_impact:.2f}",
@@ -181,13 +225,15 @@ def export_client_diff_csv(
         )
 
     buf.seek(0)
-    safe_cli = cliente.lower().replace(" ", "_")
+    safe_cli = re.sub(r"[^a-z0-9_]+", "_", cliente.lower())
     headers = {"Content-Disposition": f'attachment; filename="extrato_auditavel_{safe_cli}.csv"'}
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv; charset=utf-8", headers=headers)
 
 
 @router.post("/cs/rh-responder", response_model=RhResponderResponse)
 def respond_to_rh(req: RhResponderRequest) -> RhResponderResponse:
+    _validate_date_str("date_a", req.date_a)
+    _validate_date_str("date_b", req.date_b)
     ledger = get_ledger()
     if req.cliente not in ledger.rules_by_cliente:
         raise HTTPException(status_code=404, detail=f"Cliente não encontrado: {req.cliente}")
@@ -196,6 +242,8 @@ def respond_to_rh(req: RhResponderRequest) -> RhResponderResponse:
 
 @router.post("/commercial/simulate-tiers", response_model=CommercialSimulationResponse)
 def simulate_commercial_tiers(req: CommercialSimulationRequest) -> CommercialSimulationResponse:
+    if req.simulated_lives < 1 or req.simulated_lives > 1_000_000:
+        raise HTTPException(status_code=400, detail="simulated_lives deve estar entre 1 e 1.000.000.")
     ledger = get_ledger()
     if req.cliente not in ledger.rules_by_cliente:
         raise HTTPException(status_code=404, detail=f"Cliente não encontrado: {req.cliente}")

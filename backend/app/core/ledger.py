@@ -66,6 +66,8 @@ class EventLedger:
         self.total_pessoas: int = 0
         self.active_lives_today: int = 0
         self.active_by_cliente_today: dict[str, dict[str, int]] = {}
+        self._video_cache: dict[tuple, dict] = {}
+        self._snapshot_cache: dict[tuple, dict[tuple[str, str], EventRow]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -243,6 +245,10 @@ class EventLedger:
         Reconstrói os vínculos ativos (pessoa_id, cnpj) -> último EventRow ativo
         até `cutoff` (YYYY-MM-DD ou YYYY-MM-DD HH:MM:SS).
         """
+        cache_key = (cliente, cutoff, clock, exclude_reversals)
+        if cache_key in self._snapshot_cache:
+            return self._snapshot_cache[cache_key]
+
         events = self.events_by_cliente.get(cliente, [])
         rev_ids = self.reversal_event_ids if exclude_reversals else set()
 
@@ -263,7 +269,9 @@ class EventLedger:
         for e in filtered:
             latest[(e.pessoa_id, e.cnpj)] = e
 
-        return {k: v for k, v in latest.items() if v.tipo_evento != "saida"}
+        result = {k: v for k, v in latest.items() if v.tipo_evento != "saida"}
+        self._snapshot_cache[cache_key] = result
+        return result
 
     def build_monthly_video(
         self,
@@ -278,6 +286,10 @@ class EventLedger:
         Retorna série diária, conjuntos únicos de pessoas ativas >=1 dia,
         person-days por pessoa e por CNPJ, e métricas de sobreposição multi-CNPJ.
         """
+        cache_key = (cliente, competencia, clock, exclude_reversals, exit_inclusive)
+        if cache_key in self._video_cache:
+            return self._video_cache[cache_key]
+
         year, month = map(int, competencia.split("-"))
         ndays = calendar.monthrange(year, month)[1]
         month_start = f"{competencia}-01"
@@ -395,7 +407,7 @@ class EventLedger:
                 )
             )
 
-        return {
+        out = {
             "competencia": competencia,
             "ndays": ndays,
             "daily_series": daily_series,
@@ -406,6 +418,8 @@ class EventLedger:
             "person_days_by_cnpj": dict(person_days_by_cnpj),
             "max_overlap_links": max_overlap_on_any_day,
         }
+        self._video_cache[cache_key] = out
+        return out
 
     def diff_between_dates(
         self,

@@ -25,9 +25,20 @@ PRICE_RE = re.compile(r"R\$\s*(\d+[.,]\d{2})")
 
 
 def extract_pdf_text(pdf_bytes: bytes) -> str:
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    pages = [page.extract_text() or "" for page in reader.pages]
-    return "\n".join(pages).strip()
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
+        raise ValueError("Arquivo inválido: assinatura PDF (%PDF-) não encontrada.")
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        text = "\n".join(pages).strip()
+    except Exception as exc:
+        raise ValueError(f"Não foi possível ler o PDF enviado: {exc}") from exc
+    if len(text) < 40:
+        raise ValueError(
+            "PDF sem texto legível extraível (possível documento escaneado em imagem). "
+            "Envie um PDF pesquisável ou utilize OCR prévio."
+        )
+    return text
 
 
 def extract_remuneration_section(full_text: str) -> str:

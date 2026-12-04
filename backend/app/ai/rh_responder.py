@@ -11,14 +11,34 @@ def _build_deterministic_message(
     req: RhResponderRequest, diff: DateDiffResult, clause_summary: str
 ) -> tuple[str, str, str]:
     """Constrói assunto, rascunho pronto para envio ao RH e orientação interna de CS sem qualquer alucinação."""
+    plan_a_str = " + ".join(f"{cnt} {pl}" for pl, cnt in diff.count_a_by_plan.items()) or "0"
+    plan_b_str = " + ".join(f"{cnt} {pl}" for pl, cnt in diff.count_b_by_plan.items()) or "0"
+
+    # Tratamento explícito quando não há divergência entre as duas datas (evita frase incoerente)
+    if diff.net_diff == 0 and diff.total_exits == 0 and diff.total_entries == 0:
+        subject = f"Conferência da Fatura ({req.cliente}) — Base Sem Divergência ({diff.count_a})"
+        draft = (
+            f"Olá, equipe de RH da {req.cliente},\n\n"
+            f"Realizei a conferência no nosso histórico de movimentações comparando {diff.date_a[:10]} ({diff.clock_a}) "
+            f"e {diff.date_b[:10]} ({diff.clock_b}), e ambos os momentos registram exatamente {diff.count_a} ({plan_a_str}), "
+            f"sem entradas ou saídas nesse intervalo.\n\n"
+            f"Caso o número na sua planilha interna esteja diferente, vale verificarmos se o filtro usado considerou "
+            f"dependentes/titulares, um CNPJ específico ou movimentações com data informada retroativa. "
+            f"Pode me confirmar a data exata e o critério do arquivo que você baixou para auditarmos juntos?\n\n"
+            f"Um abraço,\nTime de Customer Success · Medipreço"
+        )
+        guidance = (
+            f"Nenhuma diferença encontrada entre {diff.date_a} e {diff.date_b} ({diff.count_a} = {diff.count_b}). "
+            "Informação insuficiente para explicar divergência externa: solicitar ao RH a data/hora exata da extração "
+            "e confirmar se a conferência foi feita por vidas ou titulares."
+        )
+        return subject, draft, guidance
+
     subject = f"Detalhamento da Fatura ({req.cliente}) — Conciliação {diff.count_a} vs {diff.count_b} vidas"
 
     # Agrupa saídas por data_processamento para explicar lotes semanais com clareza
     proc_dates = sorted({p.data_processamento[:10] for p in diff.people if p.direction == "saiu"})
     proc_str = ", ".join(proc_dates) if proc_dates else "período posterior ao corte"
-
-    plan_a_str = " + ".join(f"{cnt} {pl}" for pl, cnt in diff.count_a_by_plan.items())
-    plan_b_str = " + ".join(f"{cnt} {pl}" for pl, cnt in diff.count_b_by_plan.items())
 
     if req.channel == "whatsapp":
         draft = (
